@@ -1,0 +1,15 @@
+version: "3.8"
+
+services:
+  visa-bot:
+    build: .
+    container_name: idata-visa-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./screenshots:/app/screenshots
+      - ./bot_data:/app/.browser_data
+    environment:
+      - HEADLESS=true
+    shm_size: "2gb"

@@ -30,3 +30,9 @@ env/
 .env/
 __pycache__/
 *.pyc
+
+# bot data
+screenshots/
+.browser_data/
+bot_data/
+bot.log

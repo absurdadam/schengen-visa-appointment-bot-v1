@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { playNotification } from "../public/notification";
-import { months, countryTr, countries, citiesTR } from "./store/enums";
+import { months, countryTr, countries, citiesTR, API_URLS } from "./store/enums";
 
 export default function Home() {
   const [botToken, setBotToken] = useState("");
@@ -129,7 +129,7 @@ export default function Home() {
           message += `📝 Alt Kategori: ${appt.visa_subcategory}\n`;
         }
         const link = appt.book_now_link || "Link mevcut değil";
-        message += `\n🔗 <a href="${link}" target="_blank" rel="noopener noreferrer">Randevu almak için tıklayın</a>\n`;
+        message += `\n🔗 Randevu Linki: ${link}\n`;
       });
       return message;
     },
@@ -143,85 +143,92 @@ export default function Home() {
   }, []);
 
   const checkAppointments = useCallback(async () => {
-    try {
-      const response = await fetch(
-        "https://api.schengenvisaappointments.com/api/visa-list/?format=json",
-        {
+    let lastError = null;
+
+    for (const apiUrl of API_URLS) {
+      try {
+        const response = await fetch(apiUrl, {
           method: "GET",
           headers: {
             Accept: "application/json",
-            "Content-Type": "application/json",
           },
-        }
-      );
+        });
 
-      if (!response.ok || response?.length <= 0) {
-        throw new Error(
-          `API yanıt vermedi (${response.status}): ${response.statusText}`
-        );
-      }
-
-      const appointments = await response.json();
-
-      if (!Array.isArray(appointments)) {
-        throw new Error("API yanıtı beklenen formatta değil");
-      }
-
-      const availableAppointments = appointments.filter((appointment) => {
-        if (
-          !appointment.source_country ||
-          !appointment.mission_country ||
-          !appointment.center_name
-        ) {
-          return false;
+        if (!response.ok) {
+          lastError = `API yanıt vermedi (${apiUrl}): ${response.status}`;
+          continue;
         }
 
-        return (
-          appointment.source_country === "Turkiye" &&
-          appointment.mission_country.toLowerCase() === country.toLowerCase() &&
-          appointment.center_name.toLowerCase().includes(city.toLowerCase())
-        );
-      });
+        const appointments = await response.json();
 
-      if (availableAppointments.length > 0) {
-        const message = formatAppointmentMessage(availableAppointments);
-        if (useTelegram) {
-          await sendTelegramMessage(message);
+        if (!Array.isArray(appointments)) {
+          lastError = `API yanıtı beklenen formatta değil (${apiUrl})`;
+          continue;
         }
-        addMessage("appointment", message);
-        showWebNotification(message);
 
-        try {
-          await playNotification();
-        } catch (error) {
-          addMessage("error", "Ses bildirimi çalınamadı");
+        if (appointments.length === 0) {
+          lastError = `API boş veri döndürdü (${apiUrl})`;
+          continue;
         }
-      } else {
-        const statusMessage = `Kontrol edildi: ${
-          countryTr[country] || country
-        } - ${city} (Randevu bulunamadı)`;
-        addMessage("status", statusMessage);
-        showWebNotification(statusMessage, "info");
-      }
-    } catch (error) {
-      addMessage("error", `Hata: ${error.message}`);
-      showWebNotification(error.message, "error");
 
-      if (error.message.includes("API yanıt vermedi")) {
-        stopChecking();
-        addMessage(
-          "error",
-          "API hatası nedeniyle kontroller durduruldu. Lütfen daha sonra tekrar deneyin."
-        );
+        const availableAppointments = appointments.filter((appointment) => {
+          if (
+            !appointment.source_country ||
+            !appointment.mission_country ||
+            !appointment.center_name
+          ) {
+            return false;
+          }
+
+          return (
+            appointment.source_country === "Turkiye" &&
+            appointment.mission_country.toLowerCase() ===
+              country.toLowerCase() &&
+            appointment.center_name.toLowerCase().includes(city.toLowerCase())
+          );
+        });
+
+        if (availableAppointments.length > 0) {
+          const message = formatAppointmentMessage(availableAppointments);
+          if (useTelegram) {
+            await sendTelegramMessage(message);
+          }
+          addMessage("appointment", message);
+          showWebNotification(message);
+
+          try {
+            await playNotification();
+          } catch (error) {
+            addMessage("error", "Ses bildirimi çalınamadı");
+          }
+        } else {
+          const statusMessage = `Kontrol edildi: ${
+            countryTr[country] || country
+          } - ${city} (Randevu bulunamadı)`;
+          addMessage("status", statusMessage);
+          showWebNotification(statusMessage, "info");
+        }
+        return;
+      } catch (error) {
+        lastError = `API bağlantı hatası (${apiUrl}): ${error.message}`;
+        continue;
       }
     }
+
+    addMessage(
+      "error",
+      `Tüm API kaynakları başarısız oldu. Son hata: ${lastError}`
+    );
+    showWebNotification(
+      "Tüm API kaynakları başarısız. Sonraki kontrolde tekrar denenecek.",
+      "error"
+    );
   }, [
     country,
     city,
     formatAppointmentMessage,
     sendTelegramMessage,
     addMessage,
-    stopChecking,
     useTelegram,
     showWebNotification,
   ]);
@@ -461,10 +468,9 @@ export default function Home() {
                   <i className="fas fa-clock"></i>
                   {message.timestamp}
                 </div>
-                <div
-                  className="message-content"
-                  dangerouslySetInnerHTML={{ __html: message.content }}
-                ></div>
+                <div className="message-content" style={{ whiteSpace: "pre-wrap" }}>
+                  {message.content}
+                </div>
               </div>
             ))}
           </div>

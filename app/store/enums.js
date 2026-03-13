@@ -104,6 +104,11 @@ export const countries = [
   },
 ];
 
+export const API_URLS = [
+  "https://api.schengenvisaappointments.com/api/visa-list/?format=json",
+  "https://api.visasbot.com/api/visa/list",
+];
+
 export const citiesTR = [
   {
     label: "İstanbul",

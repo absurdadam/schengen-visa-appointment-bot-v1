@@ -5,10 +5,12 @@ Schengen Visa Appointment Check Program
 
 import os
 import sys
+import ssl
 import logging
 import json
 import asyncio
 import aiohttp
+import certifi
 from dotenv import load_dotenv
 from telegram.ext import Application
 
@@ -30,7 +32,15 @@ logger = logging.getLogger(__name__)
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 
-API_URL = "https://api.schengenvisaappointments.com/api/visa-list/?format=json"
+API_URLS = [
+    "https://api.schengenvisaappointments.com/api/visa-list/?format=json",
+    "https://api.visasbot.com/api/visa/list",
+]
+
+# .env'den özel API URL'i varsa ekle
+CUSTOM_API_URL = os.getenv('CUSTOM_API_URL')
+if CUSTOM_API_URL:
+    API_URLS.insert(0, CUSTOM_API_URL)
 
 # Ülke isimleri sözlüğü
 COUNTRIES_TR = {
@@ -133,65 +143,92 @@ class AppointmentChecker:
                 logger.error(f"Telegram bildirimi gönderilemedi: {str(e)}")
 
     async def check_appointments(self):
-        """API'den randevu kontrolü yap"""
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(API_URL) as response:
-                    if response.status != 200:
-                        raise Exception(f"API yanıt vermedi: {response.status}")
-                    
-                    appointments = await response.json()
-                    available_appointments = []
-                    
-                    for appointment in appointments:
-                        # Randevu tarihi kontrolü
-                        appointment_date = appointment.get('appointment_date')
-                        if not appointment_date:
-                            continue  # Randevu tarihi yoksa diğer kontrollere geçme
-                        
-                        if (appointment['source_country'] == 'Turkiye' and 
-                            appointment['mission_country'].lower() == self.country.lower() and 
-                            self.city.lower() in appointment['center_name'].lower()):
-                            
-                            available_appointments.append({
-                                'country': appointment['mission_country'],
-                                'city': appointment['center_name'],
-                                'date': appointment_date,
-                                'category': appointment['visa_category'],
-                                'subcategory': appointment['visa_subcategory'],
-                                'link': appointment['book_now_link']
-                            })
+        """API'den randevu kontrolü yap - birden fazla API kaynağını dener"""
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
+        connector = aiohttp.TCPConnector(ssl=ssl_context)
+        timeout = aiohttp.ClientTimeout(total=10)
 
-                    if available_appointments:
-                        # Tarihe göre sırala
-                        available_appointments.sort(key=lambda x: x['date'])
-                        
-                        for appt in available_appointments:
-                            # Ülke adını Türkçeye çevir
-                            country_tr = COUNTRIES_TR.get(appt['country'], appt['country'])
-                            # Tarihi formatla
-                            formatted_date = format_date(appt['date'])
+        last_error = None
+        for api_url in API_URLS:
+            try:
+                async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+                    async with session.get(api_url) as response:
+                        if response.status != 200:
+                            last_error = f"API yanıt vermedi ({api_url}): {response.status}"
+                            logger.warning(last_error)
+                            continue
 
-                            message = f"🎉 {country_tr} için randevu bulundu!\n\n"
-                            message += f"🏢 Merkez: {appt['city']}\n"
-                            message += f"📅 Tarih: {formatted_date}\n"
-                            message += f"📋 Kategori: {appt['category']}\n"
-                            if appt['subcategory']:  # Alt kategori varsa ekle
-                                message += f"📝 Alt Kategori: {appt['subcategory']}\n"
-                            message += f"\n🔗 Randevu Linki:\n{appt['link']}"
-                            
-                            await self.send_notification(message)
-                        
-                        return True
-                    
-                    logger.info(f"Uygun randevu bulunamadı: {self.country} - {self.city}")
-                    return False
+                        appointments = await response.json()
 
-        except Exception as e:
-            error_message = f"❌ API kontrolü sırasında hata: {str(e)}"
-            logger.error(error_message)
-            await self.send_notification(error_message)
-            return False
+                        if not isinstance(appointments, list):
+                            last_error = f"API yanıtı beklenen formatta değil ({api_url})"
+                            logger.warning(last_error)
+                            continue
+
+                        if len(appointments) == 0:
+                            last_error = f"API boş veri döndürdü ({api_url})"
+                            logger.warning(last_error)
+                            continue
+
+                        available_appointments = []
+
+                        for appointment in appointments:
+                            appointment_date = appointment.get('appointment_date')
+                            if not appointment_date:
+                                continue
+
+                            if (appointment.get('source_country') == 'Turkiye' and
+                                appointment.get('mission_country', '').lower() == self.country.lower() and
+                                self.city.lower() in appointment.get('center_name', '').lower()):
+
+                                available_appointments.append({
+                                    'country': appointment['mission_country'],
+                                    'city': appointment['center_name'],
+                                    'date': appointment_date,
+                                    'category': appointment.get('visa_category', ''),
+                                    'subcategory': appointment.get('visa_subcategory', ''),
+                                    'link': appointment.get('book_now_link', '')
+                                })
+
+                        if available_appointments:
+                            available_appointments.sort(key=lambda x: x['date'])
+
+                            for appt in available_appointments:
+                                country_tr = COUNTRIES_TR.get(appt['country'], appt['country'])
+                                formatted_date = format_date(appt['date'])
+
+                                message = f"🎉 {country_tr} için randevu bulundu!\n\n"
+                                message += f"🏢 Merkez: {appt['city']}\n"
+                                message += f"📅 Tarih: {formatted_date}\n"
+                                message += f"📋 Kategori: {appt['category']}\n"
+                                if appt['subcategory']:
+                                    message += f"📝 Alt Kategori: {appt['subcategory']}\n"
+                                message += f"\n🔗 Randevu Linki:\n{appt['link']}"
+
+                                await self.send_notification(message)
+
+                            return True
+
+                        logger.info(f"Uygun randevu bulunamadı: {self.country} - {self.city}")
+                        return False
+
+            except asyncio.TimeoutError:
+                last_error = f"API zaman aşımı ({api_url})"
+                logger.warning(last_error)
+                continue
+            except aiohttp.ClientError as e:
+                last_error = f"API bağlantı hatası ({api_url}): {str(e)}"
+                logger.warning(last_error)
+                continue
+            except Exception as e:
+                last_error = f"API kontrolü sırasında hata ({api_url}): {str(e)}"
+                logger.warning(last_error)
+                continue
+
+        error_message = f"❌ Tüm API kaynakları başarısız oldu. Son hata: {last_error}"
+        logger.error(error_message)
+        await self.send_notification(error_message)
+        return False
 
 def get_user_input():
     """Kullanıcıdan giriş al"""
@@ -239,16 +276,15 @@ def get_user_input():
         '3': 'Izmir',
         '4': 'Antalya',
         '5': 'Gaziantep',
-		'6': 'Bursa',
-		'7': 'Antalya',
-		'8': 'Edirne',
+        '6': 'Bursa',
+        '7': 'Edirne',
     }
-    
+
     print("\nŞehir seçimi yapınız:")
     for key, value in cities.items():
         print(f"{key}. {value}")
-    
-    city_choice = input("\nSeçiminiz (1-5): ")
+
+    city_choice = input("\nSeçiminiz (1-7): ")
     selected_city = cities.get(city_choice)
     
     if not selected_city:
